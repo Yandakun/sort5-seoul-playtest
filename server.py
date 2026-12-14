@@ -344,28 +344,60 @@ def resolve_initial_pass(room: Room):
 
 def offer_cards(room: Room, i: int, cards: list[str], target: int):
     cfg=rule(room)
-    if room.phase!='turn' or room.turn!=i or room.players[i].char not in cfg.two_cards:
+    if room.phase != 'turn' or room.turn != i or room.players[i].char not in cfg.two_cards:
         raise ValueError("This turn does not permit a two-card offer")
-    if len(cards)!=2 or cards[0]==cards[1] or not all(can_pass(room,i,c,target) for c in cards):
+    if len(cards) != 2 or cards[0] == cards[1] or not all(can_pass(room, i, c, target) for c in cards):
         raise ValueError("Offer exactly two different cards to an eligible recipient")
-    room.phase='offer_choice'
-    room.pending={'from':i,'to':target,'cards':cards[:], 'public_cards':[c if c in room.public or room.players[i].char in cfg.faceup else None for c in cards],
-                  'recipient_cards': cards[:] if room.city == 'berlin' and room.mission == 3 else None}
-    append_history(room,f"{room.players[i].name} offered two cards to {room.players[target].name}.")
+    # Both cards physically leave the sender's available hand while the recipient
+    # chooses. They are held in a server-side escrow, not given to the recipient.
+    # A rejected card MUST be returned before the sender's turn can finish.
+    sender = room.players[i]
+    for c in cards:
+        sender.hand.remove(c)
+    room.phase = 'offer_choice'
+    room.pending = {
+        'from': i, 'to': target, 'cards': cards[:],
+        'public_cards': [c if c in room.public or sender.char in cfg.faceup else None for c in cards],
+        'recipient_cards': cards[:] if room.city == 'berlin' and room.mission == 3 else None,
+    }
+    append_history(room, f"{sender.name} set aside two cards for {room.players[target].name} to choose from.")
     if room.players[target].bot:
-        # Only publicly shown cards can affect the receiving bot's choice.
-        # Never inspect the undisclosed second card in room.pending['cards'].
         choose_offer(room, target, bot_offer_choice(room, target))
 
 
 def choose_offer(room: Room, receiver: int, choice: int):
-    if room.phase!='offer_choice' or not room.pending or room.pending['to']!=receiver or choice not in (0,1):
+    if room.phase != 'offer_choice' or not room.pending or room.pending['to'] != receiver or choice not in (0, 1):
         raise ValueError("No pending offer for this recipient")
-    pending=room.pending
-    source=pending['from'];selected=pending['cards'][choice]
-    room.phase='turn';room.turn=source;room.pending=None
-    pass_card(room,source,selected,receiver)
-    append_history(room,"One card was accepted; the other returned to its original owner.")
+    pending = room.pending
+    source = pending['from']
+    selected, rejected = pending['cards'][choice], pending['cards'][1-choice]
+    sender = room.players[source]
+    before_sender = len(sender.hand) + 2  # includes both cards held in escrow
+    before_receiver = len(room.players[receiver].hand)
+    if selected in sender.hand or rejected in sender.hand:
+        raise AssertionError('Offered cards must be held in escrow until the choice resolves')
+    # Return the unchosen card FIRST, then pass exactly one chosen card.
+    # The chosen card is briefly restored to the sender solely so that the
+    # normal pass_card validation/turn/completion/feedback logic applies.
+    sender.hand.append(rejected)
+    append_history(room, f"{room.players[receiver].name} chose one card; the other was returned to {sender.name}.")
+    sender.hand.append(selected)
+    room.phase = 'turn'
+    room.turn = source
+    room.pending = None
+    pass_card(room, source, selected, receiver)
+    if (len(sender.hand) != before_sender - 1
+            or len(room.players[receiver].hand) != before_receiver + 1
+            or rejected not in sender.hand or selected not in room.players[receiver].hand):
+        raise AssertionError('Two-card offer violated card ownership conservation')
+    if room.turn_events and room.turn_events[-1]['from'] == source and room.turn_events[-1]['to'] == receiver:
+        event = room.turn_events[-1]
+        event.update(two_card_offer=True, card_returned=True,
+                     sender_hand_before=before_sender,
+                     sender_hand_after=before_sender - 1,
+                     receiver_hand_before=before_receiver,
+                     receiver_hand_after=before_receiver + 1)
+    append_history(room, f"Two-card offer resolved: 1 accepted, 1 returned. Sender {before_sender}->{before_sender-1}, recipient {before_receiver}->{before_receiver+1}.")
 
 
 def guess_received_card(room: Room, receiver: int, guess: int):
@@ -837,6 +869,13 @@ def bot_second_offer(room: Room, sender: int, primary: str, target: int) -> Opti
     choices = [c for c in player.hand if c != primary and can_pass(room, sender, c, target)]
     if not choices:
         return None
+    # In a two-card offer the recipient can accept either card. Prevent the
+    # previously received card being snuck back as the *second* offered card.
+    # If it is the only legal companion, keep it rather than deadlock the game.
+    safer_choices = [c for c in choices
+                     if not (c == player.last_received and player.last_sender == target)]
+    if safer_choices:
+        choices = safer_choices
     def score(card):
         if card == 'start':
             return -12.0
@@ -1296,6 +1335,14 @@ def bot_choice(room: Room, i: int):
         else:
             candidates = info_cards  # unavoidable if the hand contains one color
 
+    # The default goal filter sometimes leaves the freshly rejected card as
+    # the *only* candidate. Expand to other held Information Cards when this
+    # would otherwise cause an immediate return to the previous sender.
+    # Do not sacrifice an already-completed set solely to prevent a bounce.
+    if (p.last_received in info_cards and p.last_sender in others
+            and not info_set(info_cards)):
+        candidates = list(dict.fromkeys(candidates + info_cards))
+
     ranked = []
     cfg = rule(room)
     next_position = len(room.completion_order) + 1
@@ -1411,7 +1458,13 @@ def bot_choice(room: Room, i: int):
             ranked.append((score, card, target))
     if not ranked:
         return None
-    _, card, target = max(ranked)
+    # Do not immediately send the very same card back to its previous sender
+    # when some other legal transfer exists. This covers human->AI and AI->AI
+    # receipts alike. Keep a fallback for missions with forced directions or
+    # only one eligible recipient; never create a false 'no legal recipient'.
+    non_bounce = [(score, card, target) for score, card, target in ranked
+                  if not (p.last_received == card and p.last_sender == target)]
+    _, card, target = max(non_bounce if non_bounce else ranked)
     return card, target
 
 def advance_bot(room: Room):
