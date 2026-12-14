@@ -261,7 +261,7 @@ function offerChoicePanel(){
  const recipient=state.offer.to===state.me && state.inspect===null;
  const source=state.players[state.offer.from];
  if(!recipient)return `<section class="offer-choice-panel"><strong>Two-card offer in progress</strong><p>Two cards are temporarily out of your hand. Waiting for ${escapeHTML(state.players[state.offer.to]?.name||'recipient')} to choose; the unchosen card will return before the turn changes.</p></section>`;
- return `<section class="offer-choice-panel"><strong>Choose One Card</strong><p>${escapeHTML(source.name)} offered 2 cards. ${state.city==='berlin' && state.mission===3?'Look at both cards and choose one.':'Choose one of the offered cards.'} The unchosen card returns to the sender before the turn moves on. The recipient then uses a red Time Chip in Paris #02.</p>
+ return `<section class="offer-choice-panel"><strong>Choose One Card</strong><p>${escapeHTML(source.name)} offered 2 cards. ${(state.city==='berlin' && state.mission===3)||(state.city==='paris' && state.mission===2)?'Look at both cards and choose one.':'Choose one of the offered cards.'} The unchosen card returns to the sender before the turn moves on. The recipient then uses a red Time Chip in Paris #02.</p>
    <div class="offer-options">${[0,1].map(i=>{
      const card=state.offer.public_cards?.[i];
      return `<button type="button" class="offer-option" data-offer-choice="${i}"><img src="${imageFor(card?{id:card,visible:true}:null)}" alt="Offered card ${i+1}" /><span>Choose Card ${i+1}</span></button>`;

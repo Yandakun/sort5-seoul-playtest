@@ -358,7 +358,7 @@ def offer_cards(room: Room, i: int, cards: list[str], target: int):
     room.pending = {
         'from': i, 'to': target, 'cards': cards[:],
         'public_cards': [c if c in room.public or sender.char in cfg.faceup else None for c in cards],
-        'recipient_cards': cards[:] if room.city == 'berlin' and room.mission == 3 else None,
+        'recipient_cards': cards[:] if (room.city, room.mission) in (('berlin', 3), ('paris', 2)) else None,
     }
     append_history(room, f"{sender.name} set aside two cards for {room.players[target].name} to choose from.")
     if room.players[target].bot:
