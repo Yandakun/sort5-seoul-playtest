@@ -28,7 +28,7 @@ def test_offer_private_to_recipient_and_other_players():
         assert view['phase']=='offer_choice'
         assert 'cards' not in view['offer']
         assert 'cards' not in (view.get('pending') or {})
-        assert view['offer']['public_cards']==[None,None]
+        assert view['offer']['public_cards']==(cards if member == m[2] else [None,None])
     assert a(1,'choose_offer',choice='0').status_code==400
     assert a(2,'choose_offer',choice='0').status_code==200
     assert cards[0] in r.players[2].hand and cards[1] in r.players[3].hand

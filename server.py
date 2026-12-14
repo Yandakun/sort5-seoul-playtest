@@ -39,9 +39,9 @@ MISSION_CHIPS = {i:M[('seoul',i)].chips for i in range(1,6)}
 MISSION_RULES = {i:M[('seoul',i)].description for i in range(1,6)}
 def rule(room): return M[(room.city,room.mission)]
 
-# A non-information Starting Card is treated as 'not needed' on receipt in this
-# playtest. The rulebook does not state a special exception; verify with publisher.
-START_RECEIPT_POLICY = "consume_negative_chip"
+# Human recipients choose a chip when receiving the Starting Card.
+# Bots automatically use red; mission-level forced-red feedback still applies.
+START_RECEIPT_POLICY = "manual_human_feedback"
 
 class CreateBody(BaseModel):
     name: str = Field(min_length=1, max_length=32)
@@ -65,6 +65,7 @@ class ActionBody(BaseModel):
     cards: Optional[list[str]] = None
     choice: Optional[str] = None
     guess: Optional[int] = None
+    declare_complete: Optional[bool] = None
 
 @dataclass
 class Player:
@@ -483,7 +484,7 @@ def ai_transfer_routes(room: Room, source: int) -> list[int]:
     opposite = relative_seat(room, source, "opposite")
     out = []
     for j, p in enumerate(room.players):
-        if source == j or p.done:
+        if source == j or p.done or chips_left(room, j) <= 0:
             continue
         if ch in cfg.left_only and j != left:
             continue
@@ -517,10 +518,45 @@ def ai_two_turn_value(room: Room, sender: int, recipient: int, color: str,
     return max(0., relay_gain - future_cost * .20) * 5.0
 
 
+def chip_cost(room: Room, receiver: int, card: str, *, after_first_set: bool | None = None) -> int:
+    """Exact mandatory number of Time Chips for the next reception."""
+    cfg = rule(room)
+    has_first = bool(room.completion_order) if after_first_set is None else after_first_set
+    return (1 + int(cfg.extra_even_chip and card != 'start' and num(card) % 2 == 0)
+            + int(cfg.extra_after_first_set and has_first)
+            + int(cfg.guess_number and room.last_guess_wrong))
+
+
+def completion_allowed(room: Room, i: int) -> bool:
+    """Check a voluntary declaration against current position/color requirements."""
+    cfg = rule(room)
+    position = len(room.completion_order) + 1
+    player = room.players[i]
+    if not info_set(player.hand):
+        return False
+    fixed = dict(cfg.completion_positions)
+    if player.char in fixed and fixed[player.char] != position:
+        return False
+    color = next(col(c) for c in player.hand if c != 'start')
+    for requested_color, required_position in cfg.color_positions:
+        if color == requested_color and position != required_position:
+            return False
+        if position == required_position and color != requested_color:
+            return False
+    return True
+
+
+def chips_left(room: Room, i: int) -> int:
+    return room.shared_chips if room.shared_chips is not None else room.players[i].chips
+
+
 def can_pass(room: Room, i: int, c: str, target: int):
     basic=(room.phase=="turn" and room.turn==i and c in room.players[i].hand
            and target!=i and 0<=target<4 and not room.players[target].done)
     if not basic: return False
+    # A player with no usable chips may not receive a card at all.
+    # For conditional surcharges, verify the cost again when the transfer resolves.
+    if chips_left(room, target) < chip_cost(room, target, c): return False
     cfg=rule(room); ch=room.players[i].char
     active=sum(not p.done for p in room.players)
     left=relative_seat(room, i, "left", skip_done=True)
@@ -581,8 +617,8 @@ def after_received(room: Room, target: int, card: str):
             finish(room, False, "The final player revealed an incomplete Information Set.")
         return
     p = room.players[target]
-    if (room.shared_chips if room.shared_chips is not None else p.chips) <= 0:
-        finish(room, False, f"{p.name} has no Time Chips available to receive another card.")
+    if chips_left(room, target) < chip_cost(room, target, card):
+        finish(room, False, f"{p.name} cannot pay the Time Chips required to receive another card.")
         return
     cfg = rule(room)
     forced_negative = (cfg.feedback in ('negative_only', 'count_color') or
@@ -615,6 +651,38 @@ def after_received(room: Room, target: int, card: str):
         room.phase = "feedback"
         room.pending = {"to": target, "card": card}
 
+def resolve_completion_choice(room: Room, sender: int, declare: bool):
+    """Finish sender's post-pass declaration before the recipient reacts."""
+    if room.phase != 'completion_choice' or not room.pending or room.pending['from'] != sender:
+        raise ValueError('No pending set completion declaration')
+    target = room.pending['to']
+    card = room.pending['card']
+    room.pending = None
+    if declare:
+        if not completion_allowed(room, sender):
+            # The real rules allow deferring, not declaring an illegal order.
+            finish(room, False, 'A set was declared in an invalid completion position.')
+            return
+        complete_player(room, sender)
+        if room.phase == 'ended':
+            return
+        if len(room.completion_order) >= rule(room).target_sets:
+            finish(room, True, f'Mission cleared! {rule(room).target_sets} sets completed.')
+            return
+    else:
+        append_history(room, f'{room.players[sender].name} deferred set completion.')
+    if chips_left(room, sender) <= 0 and not room.players[sender].done:
+        finish(room, False, f'{room.players[sender].name} has no Time Chips after passing without completing a set.')
+        return
+    room.turn = target
+    # The transfer is already recorded; charge the receiver only after the declaration.
+    room.phase = 'turn'
+    if chips_left(room, target) < chip_cost(room, target, card):
+        finish(room, False, f'{room.players[target].name} cannot pay the required Time Chips to receive the card.')
+        return
+    after_received(room, target, card)
+
+
 def pass_card(room: Room, i: int, card: str, target: int):
     if not can_pass(room, i, card, target):
         raise ValueError("Illegal card transfer or wrong player's turn")
@@ -645,26 +713,31 @@ def pass_card(room: Room, i: int, card: str, target: int):
     room.turn_events.append({"step": room.move_count, "from": i, "to": target,
                              "card": card if card in room.public else None,
                              "face_up": card in room.public, "reaction": None, "number":num(card)})
-    if info_set(source.hand):
-        if not cfg.require_start_pass or card=='start':
-            complete_player(room,i)
-    # A completed set may end the mission on this transfer. Resolve that
-    # outcome before charging the receiving player any feedback chip.
-    # complete_player() can also end the mission on a completion-order violation.
-    if room.phase == "ended":
+    room.pending_transfer = {"sender": i, "to": target, "card": card, "public": card in room.public}
+    if info_set(source.hand) and (not cfg.require_start_pass or card == 'start'):
+        room.phase = 'completion_choice'
+        room.pending = {'from': i, 'to': target, 'card': card}
+        if source.bot:
+            # AI defers when a declaration would violate mission order.
+            resolve_completion_choice(room, i, completion_allowed(room, i) and
+                                      (ai_safe_to_leave_table(room, i) or chips_left(room, i) == 0))
         return
-    if len(room.completion_order) >= cfg.target_sets:
-        finish(room, True, f"Mission cleared! {cfg.target_sets} sets completed.")
+    # A player who spent their final chip must complete on this very pass.
+    if chips_left(room, i) <= 0:
+        finish(room, False, f'{source.name} has no Time Chips and did not complete a set after passing.')
         return
     room.turn = target
-    room.pending_transfer = {"sender": i, "to": target, "card": card, "public": card in room.public}
+    if chips_left(room, target) < chip_cost(room, target, card):
+        finish(room, False, f'{receiver.name} cannot pay the required Time Chips to receive this card.')
+        return
     after_received(room, target, card)
     # Do not automatically take AI turns; one click = one transfer.
 
 def apply_feedback(room: Room, i: int, positive: bool, is_start=False):
     p = room.players[i]
-    if (room.shared_chips if room.shared_chips is not None else p.chips) <= 0:
-        finish(room, False, f"{p.name} has no remaining Time Chips.")
+    current_card = room.pending_transfer['card'] if room.pending_transfer else (room.pending or {}).get('card', 'start')
+    if chips_left(room, i) < chip_cost(room, i, current_card):
+        finish(room, False, f"{p.name} cannot pay the required Time Chips.")
         return
     cfg=rule(room)
     actual=(False if cfg.feedback in ('negative_only','count_color') or (cfg.feedback=='negative_only_triangle' and p.char==0) else positive)
@@ -690,12 +763,12 @@ def apply_feedback(room: Room, i: int, positive: bool, is_start=False):
     if cfg.guess_number:
         extra+=int(room.last_guess_wrong)
         room.last_guess_wrong=False
-    cost=1+extra
+    cost=1+extra+int(cfg.extra_after_first_set and bool(room.completion_order))
     if room.shared_chips is not None:
-        room.shared_chips=max(0,room.shared_chips-cost)
+        room.shared_chips-=cost
         left=room.shared_chips
     else:
-        p.chips=max(0,p.chips-cost)
+        p.chips-=cost
         left=p.chips
     p_text = "red / not needed" if (not actual) else "green / needed"
     if cfg.feedback == 'count_color' and room.turn_events:
@@ -1387,6 +1460,8 @@ def snapshot(room: Room, viewer: int, inspect: Optional[int] = None):
             pending.pop('card',None)  # receiver must guess before looking
         if room.phase in ('feedback', 'announce') and view!=pending['to']:
             pending.pop('card',None)
+        if room.phase == 'completion_choice':
+            pending.pop('card', None)
         if room.phase=='offer_choice':
             pending.pop('cards',None) # sender hand remains confidential
         if room.phase=='initial_pass':pending=None
@@ -1408,6 +1483,9 @@ def snapshot(room: Room, viewer: int, inspect: Optional[int] = None):
         "announcement_count": (sum(col(c)==col(room.pending['card']) for c in room.players[view].hand)
                                if room.phase == 'announce' and room.pending and room.pending['to']==view else None),
         "turn": room.turn, "pending": pending,
+        "can_declare_complete": (completion_allowed(room, viewer)
+                                 if room.phase == 'completion_choice' and room.pending
+                                 and room.pending.get('from') == viewer else None),
         "starting_player": next((i for i, p in enumerate(room.players) if "start" in p.hand), None) if room.move_count == 0 else None,
         "history": room.history[-40:], "moves": room.move_count,
         "turn_events": [{k:v for k,v in event.items() if k!='number'} for event in room.turn_events[-120:]],
@@ -1423,6 +1501,7 @@ def snapshot(room: Room, viewer: int, inspect: Optional[int] = None):
         "allowed_actions": (['initial_pass'] if room.phase=='initial_pass' else
                             ['choose_offer'] if room.phase=='offer_choice' and pending and pending.get('to')==viewer else
                             ['guess_number'] if room.phase=='guess' and pending and pending.get('to')==viewer else
+                            ['completion_choice'] if room.phase=='completion_choice' and pending and pending.get('from')==viewer else
                             ['offer'] if room.phase=='turn' and room.turn==viewer and room.players[viewer].char in rule(room).two_cards else []),
     }
 
@@ -1531,6 +1610,10 @@ def action(body: ActionBody):
                 if str(i) in room.initial_passes:raise ValueError("Already selected")
                 room.initial_passes[str(i)]=body.card
                 resolve_initial_pass(room)
+            elif body.type == "completion_choice":
+                if body.declare_complete is None:
+                    raise ValueError('Choose whether to declare or defer set completion')
+                resolve_completion_choice(room, i, body.declare_complete)
             elif body.type == "feedback":
                 if (room.phase != "feedback" or room.pending is None
                         or room.pending.get("to") != i or body.positive is None):

@@ -321,6 +321,7 @@ function currentStage(){
   else if(phase==='offer_choice') summary='Waiting for the recipient to select 1 of 2 offered cards.';
   else if(phase==='announce') summary=`Waiting for ${escapeHTML(state.players[state.pending?.to]?.name||'recipient')} to announce their count.`;
   else if(phase==='feedback') summary=`Waiting for ${escapeHTML(state.players[state.pending?.to]?.name||'recipient')} to show a Time Chip.`;
+  else if(phase==='completion_choice') summary=`Waiting for ${escapeHTML(state.players[state.pending?.from]?.name||'sender')} to declare or defer set completion.`;
   else if(actor) summary=`It is ${playerLabel(actor)}${actor.bot?' (AI)':''}'s turn.`;
   const recentMarkup=recent?(()=>{
      const from=state.players[recent.from],to=state.players[recent.to];
@@ -384,6 +385,7 @@ function playerHandDock(){
  if(state.phase==='reveal')instruction=p.revealed?'Waiting for other players to reveal their cards':'Choose 1 card to reveal';
  if(state.phase==='announce')instruction=state.pending?.to===state.me?'Announce the number of matching-color cards':'Waiting for the recipient to announce';
  if(state.phase==='feedback')instruction=state.pending?.to===state.me?'Respond to the received card':'Waiting for the recipient’s reaction';
+ if(state.phase==='completion_choice')instruction=state.pending?.from===state.me?'Declare your completed set or continue playing':'Waiting for the sender’s completion decision';
  if(state.phase==='ended')instruction='Mission Result';
  const hand=p.hand.map(c=>{
    if(!c.id)return '';
@@ -408,6 +410,9 @@ function playerHandDock(){
    actions='<span class="dock-wait">Choose one of the offered cards in the Live Turn panel.</span>';
  } else if(state.phase==='announce'){
    actions='<span class="dock-wait">Use the Announce button in Live Turn. Red Chip is mandatory.</span>';
+ } else if(state.phase==='completion_choice' && state.pending?.from===state.me && !readOnly){
+   const allowed=state.can_declare_complete!==false;
+   actions=`<div class="completion-actions"><p>${allowed?'Your 5 Information Cards form a complete set. Declare now or defer until a later transfer.':'You have a complete set, but mission completion-order rules do not allow you to declare it now.'} Deferring with no Time Chips remaining fails the mission.</p><button class="btn primary" data-completion="true" ${allowed?'':'disabled'}>✓ Complete Set</button> <button class="btn" data-completion="false">Continue Playing</button></div>`;
  } else if(state.phase==='feedback'&&state.pending?.to===state.me&&!readOnly){
    actions=`<div class="feedback-actions"><button class="feedback-button green" data-feedback="true"><span>✓</span><b>Green Chip</b><small>Needed</small></button><button class="feedback-button red" data-feedback="false"><span>×</span><b>Red Chip</b><small>Not Needed</small></button></div>`;
  } else if(isMyTurn){
@@ -480,6 +485,7 @@ function render(){
  document.querySelectorAll('[data-target]').forEach(b=>b.addEventListener('click',()=>{selectedTarget=Number(b.dataset.target);render();}));
  document.querySelectorAll('[data-char]').forEach(b=>b.addEventListener('click',()=>action('character',{character:Number(b.dataset.char)})));
  document.querySelectorAll('[data-feedback]').forEach(b=>b.addEventListener('click',()=>action('feedback',{positive:b.dataset.feedback==='true'})));
+ document.querySelectorAll('[data-completion]').forEach(b=>b.addEventListener('click',()=>action('completion_choice',{declare_complete:b.dataset.completion==='true'})));
  document.querySelectorAll('[data-journal]').forEach(b=>b.addEventListener('click',()=>{if(!historyUnlocked){historyWarningOpen=true;}else{historyVisible=true;}journalPerson=b.dataset.journal;render();}));
  document.querySelectorAll('[data-history-toggle]').forEach(b=>b.addEventListener('click',()=>{if(b.dataset.historyToggle==='hide'){historyVisible=false;}else if(historyUnlocked){historyVisible=true;}else{historyWarningOpen=true;}render();}));
  document.querySelectorAll('[data-history-warning]').forEach(b=>b.addEventListener('click',()=>{if(b.dataset.historyWarning==='confirm'){historyUnlocked=true;historyVisible=true;}historyWarningOpen=false;render();}));

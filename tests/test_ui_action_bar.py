@@ -6,10 +6,11 @@ CSS = (ROOT / 'static' / 'style.css').read_text(encoding='utf-8')
 HTML = (ROOT / 'static' / 'index.html').read_text(encoding='utf-8')
 
 
-def test_ai_advance_is_only_in_dedicated_right_action_panel():
+def test_ai_advance_is_available_in_mobile_top_bar_and_desktop_sidebar():
     assert 'function aiTurnActionPanel()' in APP
     assert 'class="btn primary journal-ai-button" type="button" data-do="advance_ai"' in APP
-    assert 'class="journal-column">${missionCardPanel()}${aiTurnActionPanel()}${journalPanel()}' in APP
+    assert 'class="mobile-ai-turn-bar">${aiTurnActionPanel()}' in APP
+    assert 'class="desktop-ai-turn">${aiTurnActionPanel()}' in APP
     assert 'class="btn primary dock-button ai-advance"' not in APP
     assert APP.count('data-do="advance_ai"') == 1
 
@@ -28,4 +29,5 @@ def test_sidebar_position_above_history_and_remains_visible():
 
 def test_cache_busting():
     assert 'style.css?v=42' in HTML
-    assert 'app.js?v=42' in HTML
+    assert 'app.js?v=47' in HTML
+    assert 'mobile-v43.css?v=45' in HTML
